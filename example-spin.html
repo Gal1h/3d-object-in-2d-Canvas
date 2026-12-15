@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flat3D — animasi berputar</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      gap: 12px;
+      background: #101014;
+      color: #c9c9d1;
+      font: 14px/1.4 system-ui, sans-serif;
+    }
+    .hint { opacity: 0.6; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <canvas id="globe"></canvas>
+  <p class="hint">klik kanvas untuk pause / lanjut</p>
+
+  <script type="module">
+    import { Flat3D } from "./script.js";
+
+    // --- Model: globe wireframe (garis meridian + paralel) -------------------
+    const points = [];
+    const edges = [];
+
+    const pushRing = (coordinates) => {
+      const start = points.length;
+      for (const [lon, lat] of coordinates) {
+        const phi = (lat * Math.PI) / 180;
+        const theta = (lon * Math.PI) / 180;
+        const r = Math.cos(phi);
+        points.push([r * Math.cos(theta), Math.sin(phi), r * Math.sin(theta)]);
+      }
+      edges.push(Array.from({ length: coordinates.length }, (_, i) => start + i));
+    };
+
+    for (let lon = 0; lon < 360; lon += 30) {
+      pushRing(Array.from({ length: 25 }, (_, i) => [lon, -90 + i * 7.5]));
+    }
+    for (let lat = -60; lat <= 60; lat += 30) {
+      pushRing(Array.from({ length: 48 }, (_, i) => [i * 7.5, lat]));
+    }
+
+    // --- Renderer -----------------------------------------------------------
+    const fd = new Flat3D("globe", 480, {
+      background: "#15151b",
+      color: "#5eead4",
+      lineWidth: 1,
+      autoFit: true, // bola: ukuran tetap walau berputar
+    });
+
+    const position = { x: 0, y: 0 };
+    const viewport = { x: 0, y: 0 };
+
+    // 0.6 rad/detik ≈ 10 detik per putaran penuh
+    function spin({ delta }) {
+      fd.rotateBy(0, delta * 0.6, 0);
+      fd.draw(position, viewport, points, edges);
+    }
+
+    fd.animate(spin);
+
+    // --- Pause / lanjut -----------------------------------------------------
+    document.getElementById("globe").addEventListener("click", () => {
+      if (fd.animating) fd.stop();
+      else fd.animate(spin);
+    });
+  </script>
+</body>
+</html>

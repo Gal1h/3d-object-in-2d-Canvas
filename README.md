@@ -37,7 +37,8 @@ fd.init("canvasID", 500, {
   fill: 0.9,           // how much of the canvas the model fills (0..1)
   cameraDistance: 2.5, // camera distance, in units of the model radius
   rotation: null,      // initial rotation in radians: { x, y, z }
-  autoFit: true,       // refit the camera while rotating (false = constant scale)
+  autoFit: true,       // refit the camera on every draw (false = fixed scale,
+                       // fitted once; better for turntable animations)
 });
 ```
 
@@ -52,27 +53,8 @@ fd.rotate({ x: 0, y: 0, z: 0 }); // same thing, object form
 fd.resetRotation();
 ```
 
-Animate with the built-in loop — the callback receives `{ time, delta, frame }`
-(seconds and frame count) and draws by itself:
-
-```javascript
-const points = [ /* ... */ ];
-const edges  = [ /* ... */ ];
-const position = { x: 0, y: 0 };
-const viewport = { x: 0, y: 0 };
-
-fd.animate(({ delta }) => {
-  fd.rotateBy(0, delta * 0.8, 0);        // 0.8 rad/s around the vertical axis
-  fd.draw(position, viewport, points, edges);
-});
-
-fd.stop(); // later, or from inside the callback
-```
-
-With `autoFit: true` (default) the camera refits on every angle so the model
-always fills the canvas — the silhouette therefore changes size slightly while
-spinning. Set `autoFit: false` for a constant scale (at the cost of some
-clipping at extreme angles, lower `fill` if needed).
+Rotation only describes the orientation; to make it move, use `animate()` (see
+[Animation](#animation)).
 
 Many exported models are Z-up (Blender). To view one upright:
 
@@ -90,18 +72,51 @@ fd.rotate(-Math.PI / 2, 0, 0); // tip the model so Z becomes screen-up
 | `delta` | seconds | time since the previous frame, clamped to `0.1` (returning from a background tab will not teleport the model) |
 | `frame` | count | frame index, starting at `0` |
 
-```javascript
-fd.animate(({ time, delta }) => {
-  fd.rotateBy(0, delta * 0.8, 0);            // constant speed
-  fd.draw({ x: 0, y: 0, z: Math.sin(time) }, { x: 0, y: 0 }, points, edges);
-});
+A turntable — the model spins around its vertical axis at a constant speed:
 
-fd.animating;   // true while the loop runs
-fd.stop();      // cancel it (safe to call twice)
+```javascript
+const position = { x: 0, y: 0 };
+const viewport = { x: 0, y: 0 };
+
+function spin({ delta }) {
+  fd.rotateBy(0, delta * 0.8, 0);   // 0.8 rad/s ~ 7.8 s per turn
+  fd.draw(position, viewport, points, edges);
+}
+
+fd.animate(spin);
+```
+
+`draw()` clears the canvas itself, so the callback only has to draw.
+`fd.animating` tells whether the loop is running; `stop()` cancels it (safe to
+call twice). Pause and resume — for example on click:
+
+```javascript
+document.getElementById("canvasID").addEventListener("click", () => {
+  if (fd.animating) fd.stop();
+  else fd.animate(spin);
+});
 ```
 
 Calling `animate()` again restarts the loop and resets `time`. `init()` stops it
 too, and if the callback throws the loop stops and the error propagates.
+
+### Stable turntable
+
+With `autoFit: true` (default) the camera is refitted on every angle: the model
+is kept touching the `fill` boundary, so an asymmetric model appears to breathe
+(one side stays pinned while the other recedes). For a turntable use
+`autoFit: false` — the camera stays fixed, the model keeps a constant screen
+height, and only its real silhouette changes as it turns:
+
+```javascript
+fd.init("canvasID", 500, { background: "white", autoFit: false });
+```
+
+The fit is taken once, at the first draw, so set your `rotation` before drawing
+(or call `rebuild()` after changing it) to refit at that orientation.
+
+See [`example-spin.html`](example-spin.html) for a complete, runnable rotating
+globe with click-to-pause.
 
 ## Position
 
@@ -120,8 +135,6 @@ fd.draw({ x: 40, y: -20, z: 0.5 }, { x: 0, y: 0 }, points, edges);
 and can push the model past `fill` or out of the canvas. It is clamped so the
 model can never reach the camera (about `cameraDistance - 1.25 * radius`).
 `viewPort` pans the projected result, in pixels.
-
-
 
 ## Usage/Examples
 
