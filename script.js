@@ -20,6 +20,7 @@ const DEFAULT_OPTIONS = {
   cameraDistance: 2.5, // camera distance, in units of the model radius
   rotation: null, // initial model rotation in radians: { x, y, z }
   autoFit: true, // refit the camera while rotating (false = constant scale)
+  scale: 1, // model size multiplier applied on top of the auto-fit
 };
 
 const MIN_DEPTH = 1e-3;
@@ -75,6 +76,7 @@ export class Flat3D {
   #rotation = { x: 0, y: 0, z: 0 };
   #matrix = IDENTITY_MATRIX;
   #transformDirty = true;
+  #scale = 1; // uniform size multiplier, applied after the rotation
 
   #projected = null; // Float64Array of screen [x, y] pairs
 
@@ -136,6 +138,7 @@ export class Flat3D {
     this.#focal = null;
     this.#rotation = { x: 0, y: 0, z: 0 };
     this.#transformDirty = true;
+    this.#scale = DEFAULT_OPTIONS.scale;
 
     if (this.#options.rotation) this.rotate(this.#options.rotation);
 
@@ -147,7 +150,6 @@ export class Flat3D {
   get rotation() {
     return { ...this.#rotation };
   }
-
   /**
    * Set the absolute model rotation, in radians.
    * Accepts (x, y, z) or a single { x, y, z } object.
@@ -177,6 +179,47 @@ export class Flat3D {
   /** Reset the rotation back to the default view. */
   resetRotation() {
     return this.rotate(0, 0, 0);
+  }
+
+  /** Current size multiplier (1 = fitted size). */
+  getScale() {
+    return this.#scale;
+  }
+
+  /**
+   * Set the model size multiplier, applied on top of the auto-fit:
+   * `1` = fitted size, `2` = twice as big, `0.5` = half.
+   *
+   * Unlike `position.z`, which dollies the model along the view axis, scale
+   * changes the size uniformly at the same depth, so the perspective stays the
+   * same but the projected size changes.
+   *
+   * @param {number} value Positive multiplier (must be > 0).
+   * @returns {this}
+   */
+  scale(value) {
+    const multiplier = Number(value);
+    if (!Number.isFinite(multiplier) || multiplier <= 0) {
+      throw new TypeError("Flat3D: scale must be a positive number");
+    }
+    this.#scale = multiplier;
+    return this;
+  }
+
+  /** Multiply the current scale — handy for animation: `fd.scaleBy(delta * 0.5)`. */
+  scaleBy(factor) {
+    const multiplier = Number(factor);
+    if (!Number.isFinite(multiplier) || multiplier <= 0) {
+      throw new TypeError("Flat3D: scaleBy expects a positive number");
+    }
+    this.#scale *= multiplier;
+    return this;
+  }
+
+  /** Reset the scale back to 1 (fitted size). */
+  resetScale() {
+    this.#scale = 1;
+    return this;
   }
 
   /** True while the animation loop started by `animate()` is running. */
@@ -318,15 +361,16 @@ export class Flat3D {
     const focal = this.#focal;
     const projected = this.#projected;
     const [m0, m1, m2, m3, m4, m5, m6, m7, m8] = this.#matrix;
+    const scale = this.#scale;
 
     for (let i = 0; i < this.#points.length; i++) {
       const point = this.#points[i];
       const dx = point[0] - cx;
       const dy = point[1] - cy;
       const dz = point[2] - cz;
-      const rx = m0 * dx + m1 * dy + m2 * dz;
-      const ry = m3 * dx + m4 * dy + m5 * dz;
-      const rz = m6 * dx + m7 * dy + m8 * dz;
+      const rx = (m0 * dx + m1 * dy + m2 * dz) * scale;
+      const ry = (m3 * dx + m4 * dy + m5 * dz) * scale;
+      const rz = (m6 * dx + m7 * dy + m8 * dz) * scale;
       // Guard against zero/negative depth: keeps perspective finite.
       const depth = Math.max(cameraZ - rz - dolly, MIN_DEPTH);
       projected[i * 2] = originX + (rx * focal) / depth - panX;

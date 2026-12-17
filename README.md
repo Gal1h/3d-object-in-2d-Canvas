@@ -18,6 +18,10 @@ Tools for HTML canvas that can make 3D view object in 2D
 | draw() | generate the object |
 | clear() | clear the canvas |
 | rebuild() | recompute geometry after changing the arrays in place |
+| scale() | set the model size multiplier: `scale(2)` = twice as big (1 = fitted) |
+| scaleBy() | multiply the current scale (animation) |
+| resetScale() | back to the fitted size (1) |
+| getScale() | read the current size multiplier |
 
 `draw()` clears the canvas before drawing, never modifies the coordinates you
 pass in, and can therefore be called every frame (animation, rotation, ...).
@@ -39,6 +43,7 @@ fd.init("canvasID", 500, {
   rotation: null,      // initial rotation in radians: { x, y, z }
   autoFit: true,       // refit the camera on every draw (false = fixed scale,
                        // fitted once; better for turntable animations)
+  scale: 1,            // model size multiplier on top of the auto-fit
 });
 ```
 
@@ -135,6 +140,22 @@ fd.draw({ x: 40, y: -20, z: 0.5 }, { x: 0, y: 0 }, points, edges);
 and can push the model past `fill` or out of the canvas. It is clamped so the
 model can never reach the camera (about `cameraDistance - 1.25 * radius`).
 `viewPort` pans the projected result, in pixels.
+
+## Scale
+
+`scale()` sets a size multiplier on top of the auto-fit, without changing the
+depth, so the model grows/shrinks uniformly and perspective is unaffected:
+
+```javascript
+fd.scale(1.5);        // 1.5x the fitted size
+fd.scaleBy(0.1);      // relative, handy in animate()
+fd.resetScale();      // back to 1 (fitted)
+fd.getScale();        // current value
+```
+
+Unlike `position.z`, which dollies the model towards the camera (changing
+perspective and risking the near plane), `scale` keeps the same distance and
+only multiplies the projected size — good for pulsing, pop-in or UI markers.
 
 ## Usage/Examples
 
