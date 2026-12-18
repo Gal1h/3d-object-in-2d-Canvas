@@ -18,6 +18,8 @@ Tools for HTML canvas that can make 3D view object in 2D
 | draw() | generate the object |
 | clear() | clear the canvas |
 | rebuild() | recompute geometry after changing the arrays in place |
+| mode() | choose what's drawn: `"auto"`, `"edges"`, `"vertex"`, `"faces"`, `"all"`, or an array |
+| getMode() | read the resolved `{ vertex, edges, faces }` flags |
 | scale() | set the model size multiplier: `scale(2)` = twice as big (1 = fitted) |
 | scaleBy() | multiply the current scale (animation) |
 | resetScale() | back to the fitted size (1) |
@@ -44,6 +46,12 @@ fd.init("canvasID", 500, {
   autoFit: true,       // refit the camera on every draw (false = fixed scale,
                        // fitted once; better for turntable animations)
   scale: 1,            // model size multiplier on top of the auto-fit
+  mode: "auto",        // "auto" | "all" | "edges" | "vertex" | "faces"
+  vertexSize: 3,       // vertex dot radius (CSS px)
+  faceStyle: null,     // CSS fill for faces (null = translucent stroke color)
+  faceOpacity: 0.25,   // alpha used when faceStyle is null
+  faceStroke: true,    // also outline faces with color / lineWidth
+  cull: true,          // skip back-facing polygons (needs consistent winding)
 });
 ```
 
@@ -156,6 +164,37 @@ fd.getScale();        // current value
 Unlike `position.z`, which dollies the model towards the camera (changing
 perspective and risking the near plane), `scale` keeps the same distance and
 only multiplies the projected size — good for pulsing, pop-in or UI markers.
+
+## Display modes
+
+`mode()` chooses which primitives are drawn. The same `strokeConnect` data is
+interpreted as **edges** (rings with 2 vertices) and **faces** (rings with 3+
+vertices):
+
+| Mode | Draws |
+| --- | --- |
+| `"auto"` (default) | faces + their outline when the model has polygon rings, plain edges for line models, dots for a point cloud |
+| `"edges"` | lines only — the classic wireframe |
+| `"vertex"` | one dot per projected vertex (`vertexSize` px) |
+| `"faces"` | filled, depth-sorted polygons (back-face culling on by default) |
+| `"all"` | faces + edges + vertices |
+| `["edges", "vertex"]` | any combination |
+
+```javascript
+fd.mode("edges");            // wireframe
+fd.mode("faces");            // solid-ish look
+fd.mode("vertex");           // scatter plot of the vertices
+fd.mode(["edges", "vertex"]); // wireframe with dots on the joints
+fd.getMode();                // { vertex, edges, faces } (resolved)
+```
+
+Faces are painter-sorted back-to-front and, when `cull: true`, back-facing
+polygons are skipped using their screen-space winding — so give your polygons
+a consistent counter-clockwise order when seen from outside. Face fill defaults
+to a translucent tint of `color`; override it with `faceStyle` and
+`faceOpacity`, and turn the outline off with `faceStroke: false`. `"auto"`
+keeps existing line-only models (like the Doom demo) rendering exactly as
+before.
 
 ## Usage/Examples
 

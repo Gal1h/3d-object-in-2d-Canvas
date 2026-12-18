@@ -21,13 +21,109 @@ const DEFAULT_OPTIONS = {
   rotation: null, // initial model rotation in radians: { x, y, z }
   autoFit: true, // refit the camera while rotating (false = constant scale)
   scale: 1, // model size multiplier applied on top of the auto-fit
+  mode: "auto", // "auto" | "all" | "edges" | "vertex" | "faces" (or an array)
+  vertexSize: 3, // radius of the vertex dots in CSS pixels
+  faceStyle: null, // CSS fill for faces; null = translucent version of `color`
+  faceOpacity: 0.25, // alpha used when faceStyle is null
+  faceStroke: true, // also outline the faces with `color` / `lineWidth`
+  cull: true, // skip back-facing faces (needs consistent winding)
 };
+
 
 const MIN_DEPTH = 1e-3;
 const EMPTY_SEGMENTS = [];
+const EMPTY_FACES = [];
 const TWO_PI = Math.PI * 2;
 
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+/**
+ * Normalize the display mode option into a `{ vertex, edges, faces }` flag set.
+ *   "auto"  -> edges (+ faces when the model has face rings); "edges" for
+ *              line models, "vertex" for point clouds
+ *   "all"   -> everything
+ *   "edges" -> lines only (the classic wireframe)
+ *   "vertex"/"vertices"/"points" -> dots only
+ *   "faces"/"surface" -> filled faces only
+ *   ["edges", "vertex"] -> any combination
+ * Returns `null` for "auto" so the caller can resolve it per model.
+ */
+const MODE_ALIASES = {
+  all: { vertex: true, edges: true, faces: true },
+  edges: { vertex: false, edges: true, faces: false },
+  edge: { vertex: false, edges: true, faces: false },
+  lines: { vertex: false, edges: true, faces: false },
+  vertex: { vertex: true, edges: false, faces: false },
+  vertices: { vertex: true, edges: false, faces: false },
+  points: { vertex: true, edges: false, faces: false },
+  faces: { vertex: false, edges: false, faces: true },
+  face: { vertex: false, edges: false, faces: true },
+  surface: { vertex: false, edges: false, faces: true },
+};
+
+const isAutoMode = (mode) =>
+  mode === undefined || mode === null || String(mode).toLowerCase() === "auto";
+
+const parseMode = (mode) => {
+  if (isAutoMode(mode)) return null;
+
+  const flags = { vertex: false, edges: false, faces: false };
+  const list = Array.isArray(mode) ? mode : [mode];
+
+  for (const entry of list) {
+    const name = String(entry).toLowerCase();
+    const alias = MODE_ALIASES[name];
+    if (!alias) continue;
+    flags.vertex ||= alias.vertex;
+    flags.edges ||= alias.edges;
+    flags.faces ||= alias.faces;
+  }
+
+  // Nothing recognised -> draw everything, so the model never disappears.
+  if (!flags.vertex && !flags.edges && !flags.faces) return { ...MODE_ALIASES.all };
+  return flags;
+};
+
+/**
+ * Resolve "auto": show faces when the model has face rings (3+ vertices), draw
+ * their edges too; otherwise draw the edges, or dots for a point cloud.
+ */
+const autoMode = (geometry) => ({
+  vertex: geometry.faces.length === 0 && geometry.segments.length === 0,
+  edges: geometry.faces.length > 0 || geometry.segments.length > 0,
+  faces: geometry.faces.length > 0,
+});
+
+/** Split a CSS-ish color into { r, g, b } for face tinting. */
+const parseColor = (color) => {
+  if (typeof color !== "string") return null;
+  const value = color.trim();
+
+  const hex = value.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hex) {
+    const digits = hex[1];
+    const full =
+      digits.length === 3
+        ? digits.split("").map((c) => c + c).join("")
+        : digits;
+    return {
+      r: parseInt(full.slice(0, 2), 16),
+      g: parseInt(full.slice(2, 4), 16),
+      b: parseInt(full.slice(4, 6), 16),
+    };
+  }
+
+  const rgb = value.match(/^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i);
+  if (rgb) {
+    return {
+      r: clamp(Number(rgb[1]), 0, 255),
+      g: clamp(Number(rgb[2]), 0, 255),
+      b: clamp(Number(rgb[3]), 0, 255),
+    };
+  }
+
+  return null;
+};
 
 /** Keep angles in (-PI, PI] so spinning for hours never loses precision. */
 const wrapAngle = (angle) => (((angle + Math.PI) % TWO_PI) + TWO_PI) % TWO_PI - Math.PI;
@@ -64,7 +160,10 @@ export class Flat3D {
   #points = null;
   #segments = null; // flat [a, b, a, b, ...] list, duplicates removed
   #segmentCache = null; // { connect, count, segments }
+  #faces = null; // array of index rings (each >= 3 vertices)
+  #faceCache = null; // { connect, faces, segments }
   #cacheKey = null; // { points } reference used to build the camera fit
+  #mode = null; // requested flags, or null for "auto"
 
   // Cached camera setup, derived from the model bounds.
   #center = { x: 0, y: 0, z: 0 };
@@ -79,6 +178,7 @@ export class Flat3D {
   #scale = 1; // uniform size multiplier, applied after the rotation
 
   #projected = null; // Float64Array of screen [x, y] pairs
+  #depths = null; // Float64Array of view-space depth per vertex
 
   // Animation loop.
   #frame = null;
@@ -139,6 +239,7 @@ export class Flat3D {
     this.#rotation = { x: 0, y: 0, z: 0 };
     this.#transformDirty = true;
     this.#scale = DEFAULT_OPTIONS.scale;
+    this.#mode = parseMode(this.#options.mode);
 
     if (this.#options.rotation) this.rotate(this.#options.rotation);
 
@@ -307,6 +408,31 @@ export class Flat3D {
   }
 
   /**
+   * Choose what gets drawn.
+   *
+   * @param {"auto"|"all"|"edges"|"vertex"|"faces"|Array<string>} mode
+   *   `"auto"` (default) = faces + their edges when the model has polygon
+   *   rings, edges for line models, dots for point clouds; `"edges"` = classic
+   *   wireframe, `"vertex"` = dots only, `"faces"` = filled polygons only,
+   *   `"all"` = everything, or an array such as `["edges", "vertex"]`.
+   * @returns {this}
+   */
+  mode(mode) {
+    this.#options.mode = mode;
+    this.#mode = parseMode(mode);
+    return this;
+  }
+
+  /** Current display flags: `{ vertex, edges, faces }` (resolved for "auto"). */
+  getMode() {
+    if (this.#mode) return { ...this.#mode };
+    return autoMode({
+      segments: this.#segments || EMPTY_SEGMENTS,
+      faces: this.#faces || EMPTY_FACES,
+    });
+  }
+
+  /**
    * Project and draw the model.
    *
    * @param {{x?:number,y?:number,z?:number}} [position] `x`/`y` = pixel offset
@@ -360,6 +486,7 @@ export class Flat3D {
     const cameraZ = this.#cameraZ;
     const focal = this.#focal;
     const projected = this.#projected;
+    const depths = this.#depths;
     const [m0, m1, m2, m3, m4, m5, m6, m7, m8] = this.#matrix;
     const scale = this.#scale;
 
@@ -375,26 +502,118 @@ export class Flat3D {
       const depth = Math.max(cameraZ - rz - dolly, MIN_DEPTH);
       projected[i * 2] = originX + (rx * focal) / depth - panX;
       projected[i * 2 + 1] = originY - (ry * focal) / depth - panY;
+      depths[i] = cameraZ - rz - dolly;
     }
 
     const ctx = this.#ctx;
-    ctx.strokeStyle = this.#options.color;
-    ctx.lineWidth = this.#options.lineWidth;
+    const mode =
+      this.#mode ||
+      autoMode({ segments: this.#segments, faces: this.#faces });
+    const color = this.#options.color;
+    const lineWidth = this.#options.lineWidth;
+
+    // 1. Faces first so edges and vertices draw on top of them.
+    if (mode.faces) this.#drawFaces(projected, depths, ctx);
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
 
-    // All edges share a single path, so this is one stroke() call.
-    const segments = this.#segments;
-    ctx.beginPath();
-    for (let i = 0; i < segments.length; i += 2) {
-      const a = segments[i] * 2;
-      const b = segments[i + 1] * 2;
-      ctx.moveTo(projected[a], projected[a + 1]);
-      ctx.lineTo(projected[b], projected[b + 1]);
+    // 2. Edges: all segments share a single path, so this is one stroke() call.
+    if (mode.edges) {
+      const segments = this.#segments;
+      ctx.beginPath();
+      for (let i = 0; i < segments.length; i += 2) {
+        const a = segments[i] * 2;
+        const b = segments[i + 1] * 2;
+        ctx.moveTo(projected[a], projected[a + 1]);
+        ctx.lineTo(projected[b], projected[b + 1]);
+      }
+      ctx.stroke();
     }
-    ctx.stroke();
+
+    // 3. Vertices last: one filled dot per projected point.
+    if (mode.vertex) {
+      const radius = Math.max(0.5, Number(this.#options.vertexSize) || 0);
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      for (let i = 0; i < projected.length; i += 2) {
+        // Skip points behind the camera: the projection is clamped there.
+        if (depths[i / 2] <= MIN_DEPTH * 1.001) continue;
+        const x = projected[i];
+        const y = projected[i + 1];
+        ctx.moveTo(x + radius, y);
+        ctx.arc(x, y, radius, 0, TWO_PI);
+      }
+      ctx.fill();
+    }
 
     return this;
+  }
+
+  /**
+   * Fill the face polygons. Faces are painter-sorted back-to-front because the
+   * canvas has no depth buffer; back-facing polygons are skipped when `cull`.
+   * Face fill defaults to a translucent version of the stroke color.
+   */
+  #drawFaces(projected, depths, ctx) {
+    const faces = this.#faces;
+    if (faces.length === 0) return;
+
+    const stroke = this.#options.faceStroke ? this.#options.color : null;
+    const fill = this.#faceFill();
+
+    // Painter's algorithm: the face centre depth decides the drawing order.
+    const order = [];
+    for (let i = 0; i < faces.length; i++) {
+      const face = faces[i];
+      let depth = 0;
+      let area2 = 0;
+      for (let j = 0; j < face.length; j++) {
+        const k = (j + 1) % face.length;
+        const ax = projected[face[j] * 2];
+        const ay = projected[face[j] * 2 + 1];
+        const bx = projected[face[k] * 2];
+        const by = projected[face[k] * 2 + 1];
+        area2 += ax * by - bx * ay; // twice the signed screen-space area
+        depth += depths[face[j]];
+      }
+      order.push({ face, depth: depth / face.length, area2 });
+    }
+    order.sort((a, b) => b.depth - a.depth); // far first
+
+    if (stroke) {
+      ctx.lineWidth = this.#options.lineWidth;
+      ctx.strokeStyle = stroke;
+      ctx.lineJoin = "round";
+    }
+    ctx.fillStyle = fill;
+
+    for (const { face, area2 } of order) {
+      // Screen-space signed area < 0 means the polygon faces away (consistent
+      // counter-clockwise winding). Skipped only when culling is enabled.
+      if (this.#options.cull && area2 >= 0) continue;
+
+      ctx.beginPath();
+      ctx.moveTo(projected[face[0] * 2], projected[face[0] * 2 + 1]);
+      for (let j = 1; j < face.length; j++) {
+        ctx.lineTo(projected[face[j] * 2], projected[face[j] * 2 + 1]);
+      }
+      ctx.closePath();
+      ctx.fill();
+      if (stroke) ctx.stroke();
+    }
+  }
+
+  /** Resolve the face fill color (explicit `faceStyle` or a tinted stroke). */
+  #faceFill() {
+    if (this.#options.faceStyle) return this.#options.faceStyle;
+
+    const opacity = clamp(Number(this.#options.faceOpacity) || 0, 0, 1);
+    const rgb = parseColor(this.#options.color);
+    if (rgb) return `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${opacity})`;
+    return `rgba(128, 128, 128, ${opacity})`;
   }
 
   /** Clear the canvas (restoring the background color, if any). */
@@ -430,9 +649,12 @@ export class Flat3D {
   #prepare(points, strokeConnect) {
     // The edge list only depends on the indices, so it can be reused while the
     // vertices change (for example when animating with a fresh array per frame).
-    this.#segments = points.length
-      ? this.#cachedSegments(strokeConnect, points.length)
-      : EMPTY_SEGMENTS;
+    const geometry = points.length
+      ? this.#cachedGeometry(strokeConnect, points.length)
+      : { segments: EMPTY_SEGMENTS, faces: EMPTY_FACES };
+
+    this.#segments = geometry.segments;
+    this.#faces = geometry.faces;
 
     if (this.#cacheKey && this.#cacheKey.points === points) return;
 
@@ -440,6 +662,7 @@ export class Flat3D {
     if (count === 0) {
       this.#points = points;
       this.#projected = new Float64Array(0);
+      this.#depths = new Float64Array(0);
       this.#center = { x: 0, y: 0, z: 0 };
       this.#cameraZ = 1;
       this.#radius = 1;
@@ -503,6 +726,9 @@ export class Flat3D {
     if (!this.#projected || this.#projected.length !== count * 2) {
       this.#projected = new Float64Array(count * 2);
     }
+    if (!this.#depths || this.#depths.length !== count) {
+      this.#depths = new Float64Array(count);
+    }
     this.#cacheKey = { points };
   }
 
@@ -539,47 +765,69 @@ export class Flat3D {
     this.#focal = extent > 0 ? ((this.#size * fill) / 2) / extent : this.#size;
   }
 
-  #cachedSegments(strokeConnect, count) {
+  #cachedGeometry(strokeConnect, count) {
     const cache = this.#segmentCache;
     if (cache && cache.connect === strokeConnect && cache.count === count) {
-      return cache.segments;
+      return cache.geometry;
     }
-    const segments = this.#buildSegments(strokeConnect, count);
-    this.#segmentCache = { connect: strokeConnect, count, segments };
-    return segments;
+    const geometry = this.#buildGeometry(strokeConnect, count);
+    this.#segmentCache = { connect: strokeConnect, count, geometry };
+    return geometry;
   }
 
   /**
-   * Flatten the connection rings into a single segment list.
-   * Closed rings are closed automatically and repeated segments (for example
-   * the A-B / B-A pair produced by a two-point ring) are dropped.
+   * Flatten the connection rings into a single segment list, and keep every
+   * ring with three or more vertices as a closed face polygon.
+   *
+   * Faces are filled; their outline edges are added to the segment list only
+   * when they are not already covered by another ring, so an indexed mesh can
+   * pass just its face loops and still get edges in `"edges"` / `"all"` mode.
    */
-  #buildSegments(strokeConnect, count) {
+  #buildGeometry(strokeConnect, count) {
     const segments = [];
-    const seen = new Set();
+    const faces = [];
+    const seenEdges = new Set();
+    const seenFaces = new Set();
 
     for (let ringIndex = 0; ringIndex < strokeConnect.length; ringIndex++) {
       const ring = strokeConnect[ringIndex];
       if (!Array.isArray(ring) || ring.length < 2) continue;
 
+      const valid = [];
       for (let i = 0; i < ring.length; i++) {
-        const a = ring[i];
-        const b = ring[(i + 1) % ring.length];
-        if (a === b) continue;
-        if (!this.#isValidIndex(a, count) || !this.#isValidIndex(b, count)) {
+        const index = ring[i];
+        if (!this.#isValidIndex(index, count)) {
           console.warn(
-            `Flat3D: strokeConnect[${ringIndex}] contains an out-of-range index (${a}, ${b}); segment skipped`,
+            `Flat3D: strokeConnect[${ringIndex}] contains an out-of-range index (${index}); ring skipped`,
           );
-          continue;
+          valid.length = 0;
+          break;
         }
+        valid.push(index);
+      }
+      if (valid.length < 2) continue;
+
+      // A ring with >= 3 unique vertices is a polygon face.
+      if (valid.length >= 3) {
+        const key = valid.slice().sort((a, b) => a - b).join(",");
+        if (!seenFaces.has(key)) {
+          seenFaces.add(key);
+          faces.push(valid.slice());
+        }
+      }
+
+      for (let i = 0; i < valid.length; i++) {
+        const a = valid[i];
+        const b = valid[(i + 1) % valid.length];
+        if (a === b) continue;
         const key = a < b ? a * count + b : b * count + a;
-        if (seen.has(key)) continue;
-        seen.add(key);
+        if (seenEdges.has(key)) continue;
+        seenEdges.add(key);
         segments.push(a, b);
       }
     }
 
-    return segments;
+    return { segments, faces };
   }
 
   #isValidIndex(index, count) {
